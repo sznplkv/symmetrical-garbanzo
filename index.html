@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Шахматы Telegram</title>
+  <script src="https://telegram.org"></script>
+  <script src="https://cloudflare.com"></script>
+  <script src="https://unpkg.com"></script>
+  <style>
+    * { box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0; padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--tg-theme-bg-color, #1e1e1e);
+      color: var(--tg-theme-text-color, #ffffff);
+      display: flex; flex-direction: column; align-items: center; min-height: 100vh;
+    }
+    h2 { margin: 4px 0 12px; font-size: 20px; }
+    .card {
+      background: var(--tg-theme-secondary-bg-color, #2c2c2c);
+      padding: 16px; border-radius: 14px; width: 100%; max-width: 380px;
+      text-align: center; margin-bottom: 14px;
+    }
+    button {
+      width: 100%; padding: 12px; border: none; border-radius: 10px;
+      font-size: 16px; font-weight: 600; cursor: pointer; margin-top: 8px;
+      background: var(--tg-theme-button-color, #2ea6ff);
+      color: var(--tg-theme-button-text-color, #ffffff);
+    }
+    button.secondary { background: #444; color: #fff; }
+    input {
+      width: 100%; padding: 11px; border-radius: 10px; border: 1px solid #555;
+      background: #181818; color: #fff; font-size: 16px; text-align: center;
+      text-transform: uppercase; margin-top: 8px;
+    }
+    #status { font-size: 16px; font-weight: 600; margin-bottom: 10px; min-height: 24px; }
+    #board {
+      display: grid; grid-template-columns: repeat(8, 1fr);
+      width: 100%; max-width: 380px; aspect-ratio: 1 / 1;
+      border: 3px solid #4a3b2c; border-radius: 8px; overflow: hidden;
+    }
+    .sq {
+      display: flex; align-items: center; justify-content: center;
+      position: relative; cursor: pointer;
+    }
+    .light { background: #f0d9b5; }
+    .dark { background: #b58863; }
+    .selected { background: #7fc97f !important; }
+    .last-move { background: rgba(255, 255, 51, 0.45) !important; }
+    .hint::after {
+      content: ""; width: 28%; height: 28%; border-radius: 50%;
+      background: rgba(0, 0, 0, 0.25); position: absolute;
+    }
+    .piece {
+      font-size: min(9.5vw, 38px); line-height: 1; pointer-events: none;
+    }
+    .piece.w { color: #ffffff; text-shadow: 0 1px 2px #000, 0 0 2px #000; }
+    .piece.b { color: #1a1a1a; text-shadow: 0 0 1px #fff; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <h2>♟ Шахматы онлайн</h2>
+
+  <!-- Меню создания / входа -->
+  <div id="lobby" class="card">
+    <div id="lobby-msg">Создайте комнату или введите код друга</div>
+    <button id="btn-create">Создать игру (Белые)</button>
+    <div style="margin: 12px 0 4px; opacity: 0.7; font-size: 14px;">— или присоединиться —</div>
+    <input id="join-code" maxlength="5" placeholder="КОД КОМНАТЫ" />
+    <button id="btn-join" class="secondary">Войти в игру (Чёрные)</button>
+  </div>
+
+  <!-- Экран ожидания соперника -->
+  <div id="waiting" class="card hidden">
+    <div>Код вашей комнаты: <b id="room-code-display" style="font-size: 20px;">...</b></div>
+    <p style="font-size: 14px; opacity: 0.85;">Отправьте приглашение сопернику в Telegram:</p>
+    <button id="btn-invite">📩 Пригласить друга</button>
+  </div>
+
+  <!-- Игровая зона -->
+  <div id="game-area" class="hidden" style="width: 100%; max-width: 380px; text-align: center;">
+    <div id="status">Подключение...</div>
+    <div id="board"></div>
+    <button id="btn-restart" class="secondary hidden" style="margin-top: 14px;">Сыграть ещё раз</button>
+  </div>
+
+  <script>
+    // ВПИШИТЕ СЮДА ЮЗЕРНЕЙМ ВАШЕГО БОТА БЕЗ @ (например: "my_chess_bot")
+    const BOT_USERNAME = "shchmt";
+    // Короткое имя приложения, которое вы укажете в @BotFather при /newapp (например: "chess")
+    const APP_SHORT_NAME = "chess";
+
+    const tg = window.Telegram.WebApp;
+    tg.ready();
+    tg.expand();
+
+    const chess = new Chess();
+    let peer = null;
+    let conn = null;
+    let myColor = "w"; // 'w' или 'b'
+    let selectedSq = null;
+    let lastMove = null;
+    let roomCode = "";
+
+    const SYMBOLS = {
+      w: { p: "♙", n: "♘", b: "♗", r: "♖", q: "♕", k: "♔" },
+      b: { p: "♟", n: "♞", b: "♝", r: "♜", q: "♛", k: "♚" }
+    };
+
+    function randomCode() {
+      return Math.random().toString(36).substring(2, 7).toUpperCase();
+    }
+
+    function showSection(id) {
+      ["lobby", "waiting", "game-area"].forEach(s => document.getElementById(s).classList.add("hidden"));
+      document.getElementById(id).classList.remove("hidden");
+    }
+
+    function updateStatus() {
+      const el = document.getElementById("status");
+      if (chess.in_checkmate()) {
+        const win = chess.turn() === "w" ? "Чёрные" : "Белые";
+        el.textContent = `🏆 Мат! Победили ${win}`;
+        document.getElementById("btn-restart").classList.remove("hidden");
+        return;
+      }
+      if (chess.in_draw()) {
+        el.textContent = "🤝 Ничья!";
+        document.getElementById("btn-restart").classList.remove("hidden");
+        return;
+      }
+      const turnText = chess.turn() === myColor ? "Ваш ход" : "Ход соперника...";
+      const checkText = chess.in_check() ? " (⚠️ ШАХ!)" : "";
+      el.textContent = `${myColor === "w" ? "⚪ Вы за белых" : "⚫ Вы за чёрных"} • ${turnText}${checkText}`;
+    }
+
+    function renderBoard() {
+      const boardEl = document.getElementById("board");
+      boardEl.innerHTML = "";
+      const legalMoves = selectedSq ? chess.moves({ square: selectedSq, verbose: true }).map(m => m.to) : [];
+
+      const ranks = myColor === "w" ? [8,7,6,5,4,3,2,1] : [1,2,3,4,5,6,7,8];
+      const files = myColor === "w" ? ["a","b","c","d","e","f","g","h"] : ["h","g","f","e","d","c","b","a"];
+
+      for (let rIdx = 0; rIdx < 8; rIdx++) {
+        for (let fIdx = 0; fIdx < 8; fIdx++) {
+          const sqName = files[fIdx] + ranks[rIdx];
+          const sqDiv = document.createElement("div");
+          const isLight = (ranks[rIdx] + files[fIdx].charCodeAt(0)) % 2 === 1;
+          sqDiv.className = "sq " + (isLight ? "light" : "dark");
+
+          if (sqName === selectedSq) sqDiv.classList.add("selected");
+          if (lastMove && (sqName === lastMove.from || sqName === lastMove.to)) sqDiv.classList.add("last-move");
+          if (legalMoves.includes(sqName)) sqDiv.classList.add("hint");
+
+          const piece = chess.get(sqName);
+          if (piece) {
+            const pSpan = document.createElement("span");
+            pSpan.className = `piece ${piece.color}`;
+            pSpan.textContent = SYMBOLS[piece.color][piece.type];
+            sqDiv.appendChild(pSpan);
+          }
+
+          sqDiv.onclick = () => onSquareClick(sqName);
+          boardEl.appendChild(sqDiv);
+        }
+      }
+    }
+
+    function onSquareClick(sq) {
+      if (!conn || !conn.open) return;
+      if (chess.game_over() || chess.turn() !== myColor) return;
+
+      const piece = chess.get(sq);
+      if (piece && piece.color === myColor) {
+        selectedSq = selectedSq === sq ? null : sq;
+        renderBoard();
+        return;
+      }
+
+      if (selectedSq) {
+        const move = chess.move({ from: selectedSq, to: sq, promotion: "q" });
+        if (move) {
+          selectedSq = null;
+          lastMove = { from: move.from, to: move.to };
+          conn.send({ type: "move", from: move.from, to: move.to });
+          renderBoard();
+          updateStatus();
+        }
+      }
+    }
+
+    function setupConnection(connection) {
+      conn = connection;
+      conn.on("open", () => {
+        showSection("game-area");
+        renderBoard();
+        updateStatus();
+      });
+      conn.on("data", data => {
+        if (data.type === "move") {
+          chess.move({ from: data.from, to: data.to, promotion: "q" });
+          lastMove = { from: data.from, to: data.to };
+          renderBoard();
+          updateStatus();
+        } else if (data.type === "restart") {
+          chess.reset();
+          lastMove = null;
+          selectedSq = null;
+          document.getElementById("btn-restart").classList.add("hidden");
+          renderBoard();
+          updateStatus();
+        }
+      });
+      conn.on("close", () => {
+        document.getElementById("status").textContent = "❌ Соперник отключился";
+      });
+    }
+
+    // Создание комнаты (Белые)
+    document.getElementById("btn-create").onclick = () => {
+      myColor = "w";
+      roomCode = randomCode();
+      document.getElementById("room-code-display").textContent = roomCode;
+      showSection("waiting");
+
+      peer = new Peer("tgchess-" + roomCode);
+      peer.on("connection", connection => setupConnection(connection));
+    };
+
+    // Кнопка отправки приглашения в Telegram
+    document.getElementById("btn-invite").onclick = () => {
+      const link = `https://t.me{BOT_USERNAME}/${APP_SHORT_NAME}?startapp=${roomCode}`;
+      const text = encodeURIComponent("♟ Сыграем партию в шахматы?");
+      tg.openTelegramLink(`https://t.me{encodeURIComponent(link)}&text=${text}`);
+    };
+
+    // Вход в комнату (Чёрные)
+    function joinRoom(code) {
+      myColor = "b";
+      roomCode = code.trim().toUpperCase();
+      showSection("game-area");
+      document.getElementById("status").textContent = "Подключаемся к сопернику...";
+
+      peer = new Peer();
+      peer.on("open", () => {
+        const connection = peer.connect("tgchess-" + roomCode);
+        setupConnection(connection);
+      });
+    }
+
+    document.getElementById("btn-join").onclick = () => {
+      const code = document.getElementById("join-code").value;
+      if (code.length >= 4) joinRoom(code);
+    };
+
+    document.getElementById("btn-restart").onclick = () => {
+      chess.reset();
+      lastMove = null;
+      selectedSq = null;
+    
+    document.getElementById("btn-restart").classList.add("hidden");
+      if (conn && conn.open) conn.send({ type: "restart" });
+      renderBoard();
+      updateStatus();
+    };
+    // Автоматический вход, если друг перешёл по ссылке-приглашению
+       const startParam = tg.initDataUnsafe?.start_param;
+       if (startParam) {
+       joinRoom(startParam);
+    }
